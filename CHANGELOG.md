@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **Pantomime party game at `/pantomime/`** — Private game for a group of friends, served as a standalone static page from `public/pantomime/` (plain HTML/CSS/JS, no Astro layout). It is not linked from the site and carries `noindex`. Everyone picks their name and sends words into a shared pot at any time; the game phone picks two teams from the fixed name list, runs 90-second turns with "Richtig"/"Skip", counts points per team and only draws words that have not been played yet.
+  - Data lives in the Supabase table `public.pantomime_begriffe`, called over the REST API with the project's publishable key. Without sign-in the table allows reading, inserting (`id`, `begriff`, `von`) and flipping `gespielt`; no delete, text max 40 characters, names limited to the list, 1000-row cap.
+  - If the connection drops, unsent words and "played" marks stay on the phone and are delivered later; sending twice creates no duplicates.
+  - Bundles the Abril Fatface font (SIL OFL, license file alongside).
+
 ### Changed
 - **Eternal Chess and Wiki Pulse are now static pages** — The DigitalOcean droplet was repurposed, so both backends are offline. Before this change both pages kept retrying WebSocket connections and filled the console with errors. Neither page opens a network connection now.
   - *Eternal Chess* (`src/pages/projects/eternal-chess.astro`): the board is a local two-player sandbox in the browser. chess.js validates moves. Click-to-move, SAN input (also sloppy `e2e4`), slide animations, sounds, check banner and game-over overlay still work. New **Undo** and **New Game** buttons. The game is saved in `localStorage['ec_local_moves']`. Removed: the WebSocket client, the queue bar, vote-to-restart, the latency/viewers metrics, the server-offline bar, and the notification permission prompt on page load. If the chess.js CDN fails, the page shows a message instead of throwing. Copy now describes the multiplayer version in the past tense.
