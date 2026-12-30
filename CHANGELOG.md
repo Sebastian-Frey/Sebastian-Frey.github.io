@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
   - Data lives in the Supabase table `public.pantomime_begriffe`, called over the REST API with the project's publishable key. Without sign-in the table allows reading, inserting (`id`, `begriff`, `von`) and flipping `gespielt`; no delete, text max 40 characters, names limited to the list, 1000-row cap.
   - If the connection drops, unsent words and "played" marks stay on the phone and are delivered later; sending twice creates no duplicates.
   - Bundles the Abril Fatface font (SIL OFL, license file alongside).
+  - Hardened after a load test (12 phones typing at once on a flaky connection while a game runs): words typed while a send is still in flight are no longer left behind, failed sends retry on their own, one rejected word no longer blocks the rest of a batch, the same word thrown in by several people is played only once, and a late pot response can no longer undo a fresh hit.
 
 ### Changed
 - **Eternal Chess and Wiki Pulse are now static pages** — The DigitalOcean droplet was repurposed, so both backends are offline. Before this change both pages kept retrying WebSocket connections and filled the console with errors. Neither page opens a network connection now.

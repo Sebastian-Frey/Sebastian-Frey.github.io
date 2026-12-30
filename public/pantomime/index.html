@@ -489,8 +489,10 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     return a;
   };
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const cut = (s) => Array.from(s).slice(0, MAX_LEN).join('');   // nach Zeichen kürzen, damit kein Emoji halbiert wird
+  const key = (s) => s.toLowerCase();                             // gleiche Begriffe unabhängig von Groß-/Kleinschreibung
   const okWord = (w) => !!w && typeof w.id === 'string' && UUID.test(w.id) &&
-    typeof w.text === 'string' && w.text.length > 0 && w.text.length <= MAX_LEN;
+    typeof w.text === 'string' && w.text.length > 0 && Array.from(w.text).length <= MAX_LEN;
 
   const local = {
     get(k, fallback) {
@@ -501,8 +503,8 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
 
   /* ── Zustand ── */
   let view = 'home';
-  let me = { name: null, lists: {} };   // auf diesem Handy eingetippte Begriffe je Name: {id, text, sent}
-  let pot = [];                         // Topf: {id, text, by, used, d (Änderung noch nicht gespeichert)}
+  let me = { name: null, lists: {} };   // auf diesem Handy eingetippte Begriffe je Name: {id, text, sent, bad (abgelehnt)}
+  let pot = [];                         // Topf: {id, text, by, used, d (Änderung noch nicht gespeichert), t (Zeit der letzten Änderung hier)}
   let potState = 'loading';             // loading | ok | offline
   let game = null;                      // {teams: [[..],[..]], next: [0,0], team, scores: [0,0]}
   let pick = {};                        // Teamwahl: Name -> 0 | 1
@@ -511,7 +513,18 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   const saveMe = () => local.set(KEY.me, me);
   const savePot = () => local.set(KEY.pot, pot);
   const saveGame = () => local.set(KEY.game, game);
-  const unused = () => pot.filter((w) => !w.used);
+  // Derselbe Begriff von mehreren Leuten zählt als einer. Ist einer davon gespielt, gelten alle als gespielt.
+  function unused() {
+    const gone = new Set(pot.filter((w) => w.used).map((w) => key(w.text)));
+    const seen = new Set();
+    return pot.filter((w) => {
+      const k = key(w.text);
+      if (w.used || gone.has(k) || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }
+  const playedCount = () => new Set(pot.filter((w) => w.used).map((w) => key(w.text))).size;
   const mine = () => (me.name ? (me.lists[me.name] = me.lists[me.name] || []) : []);
 
   function validGame(g) {
@@ -528,13 +541,13 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
       me = { name: NAMES.includes(m.name) ? m.name : null, lists: {} };
       NAMES.forEach((n) => {
         if (Array.isArray(m.lists[n])) {
-          me.lists[n] = m.lists[n].filter(okWord).map((w) => ({ id: w.id, text: w.text, sent: !!w.sent }));
+          me.lists[n] = m.lists[n].filter(okWord).map((w) => ({ id: w.id, text: w.text, sent: !!w.sent, bad: !!w.bad }));
         }
       });
     }
     const p = local.get(KEY.pot, []);
     pot = (Array.isArray(p) ? p : []).filter(okWord)
-      .map((w) => ({ id: w.id, text: w.text, by: NAMES.includes(w.by) ? w.by : null, used: !!w.used, d: w.d ? 1 : 0 }));
+      .map((w) => ({ id: w.id, text: w.text, by: NAMES.includes(w.by) ? w.by : null, used: !!w.used, d: w.d ? 1 : 0, t: 0 }));
     const g = local.get(KEY.game, null);
     game = validGame(g) ? { teams: g.teams, next: g.next, team: g.team, scores: g.scores } : null;
   }
@@ -566,27 +579,39 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   }
 
   let syncing = null;
+  let syncQueued = false;
   let lastSync = 0;
-  // Holt den Topf. Lokal als gespielt markierte, noch nicht gespeicherte Begriffe behalten ihren Stand.
+  // Holt den Topf. Was auf diesem Handy seit dem Start der Abfrage geändert wurde oder noch nicht
+  // gespeichert ist, behält seinen Stand: eine ältere Antwort darf einen Treffer nicht zurückdrehen.
   function syncPot(force) {
-    if (syncing) return syncing;
+    if (syncing) {
+      if (force) syncQueued = true;   // läuft schon eine Abfrage, danach noch einmal frisch holen
+      return syncing;
+    }
     if (!force && potState === 'ok' && Date.now() - lastSync < 4000) return Promise.resolve(true);
     syncing = (async () => {
+      const started = Date.now();
       try {
         const rows = await api('GET', '?select=id,begriff,von,gespielt&order=erstellt_am.asc&limit=1000');
-        const dirty = new Map(pot.filter((w) => w.d).map((w) => [w.id, w]));
+        const keep = new Map(pot.filter((w) => w.d || (w.t && w.t >= started)).map((w) => [w.id, w]));
         pot = (Array.isArray(rows) ? rows : [])
           .map((r) => ({
             id: String(r.id),
-            text: clean(r.begriff).slice(0, MAX_LEN),
+            text: cut(clean(r.begriff)),
             by: NAMES.includes(r.von) ? r.von : null,
             used: r.gespielt === true,
             d: 0,
+            t: 0,
           }))
           .filter(okWord);
         pot.forEach((w) => {
-          const mineStill = dirty.get(w.id);
-          if (mineStill) { w.used = mineStill.used; w.d = 1; }
+          const here = keep.get(w.id);
+          if (here) { w.used = here.used; w.d = here.d; w.t = here.t; }
+        });
+        // Wurde ein Begriff schon gespielt und jemand wirft ihn später noch einmal ein, gilt auch der neue als gespielt
+        const gone = new Set(pot.filter((w) => w.used).map((w) => key(w.text)));
+        pot.forEach((w) => {
+          if (!w.used && gone.has(key(w.text))) { w.used = true; w.d = 1; w.t = Date.now(); }
         });
         potState = 'ok';
         lastSync = Date.now();
@@ -599,6 +624,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
         syncing = null;
         refresh();
         flush();
+        if (syncQueued) { syncQueued = false; syncPot(true); }
       }
     })();
     return syncing;
@@ -696,7 +722,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   /* ── Start ── */
   function renderHome() {
     const left = unused().length;
-    const played = pot.length - left;
+    const played = playedCount();
     let line;
     if (!pot.length) {
       line = potState === 'loading' ? 'Der Topf wird geladen …'
@@ -731,7 +757,8 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     if (!(await ask('Alle gespielten Begriffe zurück in den Topf legen?', 'Zurücklegen'))) return;
     try {
       await api('PATCH', '?gespielt=is.true', { gespielt: false }, 'return=minimal');
-      pot.forEach((w) => { w.used = false; w.d = 0; });
+      const t = Date.now();
+      pot.forEach((w) => { w.used = false; w.d = 0; w.t = t; });
       savePot();
       toast('Alle Begriffe sind wieder im Topf.');
       show(view === 'end' ? 'ready' : view);
@@ -781,55 +808,103 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
       if (w.sent) {
         li.append(el('span', 'quiet small', 'im Topf'));
       } else {
-        li.append(el('span', 'waiting small', sending ? 'wird gesendet …' : 'noch nicht gesendet'));
-        if (!sending) {
+        li.append(el('span', 'waiting small', w.bad ? 'nicht angenommen' : sending ? 'wird gesendet …' : 'noch nicht gesendet'));
+        if (w.bad || !sending) {
           const rm = el('button', 'rm', '×');
           rm.type = 'button';
           rm.setAttribute('aria-label', w.text + ' entfernen');
-          rm.addEventListener('click', () => { mine().splice(i, 1); saveMe(); renderMine(); });
+          rm.addEventListener('click', () => {
+            const at = mine().indexOf(w);
+            if (at >= 0) mine().splice(at, 1);
+            saveMe();
+            renderMine();
+          });
           li.append(rm);
         }
       }
       ul.append(li);
     });
-    const open = list.filter((w) => !w.sent).length;
+    const open = list.filter((w) => !w.sent && !w.bad).length;
     $('resend').hidden = sending || open === 0;
     $('add-note').textContent = !list.length ? 'Noch nichts eingeworfen. Deine Begriffe zeigt nur dieses Handy an.'
-      : open ? '' : 'Abgeschickt ist abgeschickt. Du kannst jederzeit nachwerfen.';
+      : open ? 'Noch nicht alles im Topf. Das Handy versucht es von selbst weiter.'
+      : 'Abgeschickt ist abgeschickt. Du kannst jederzeit nachwerfen.';
   }
 
-  // Schickt alles, was von diesem Namen noch nicht im Topf ist. Mehrfaches Senden legt nichts doppelt an.
+  let sendAgain = false;
+  let sendTimer = null;
+  let sendFails = 0;
+  const refused = (e) => !!e && [400, 409, 413, 422].includes(e.status);   // die Datenbank lehnt den Inhalt ab
+  const post = (name, list) => api('POST', '?on_conflict=id',
+    list.map((w) => ({ id: w.id, begriff: w.text, von: name })),
+    'resolution=ignore-duplicates,return=minimal');
+  const waiting = (name) => (me.lists[name] || []).filter((w) => !w.sent && !w.bad);
+
+  // Schickt alles, was auf diesem Handy noch nicht im Topf ist, auch was während des Sendens dazukommt.
+  // Mehrfaches Senden legt nichts doppelt an. Ohne Netz wird es von selbst wieder versucht.
   async function sendMine(quiet) {
-    const name = me.name;
-    if (!name || sending) return;
-    const open = mine().filter((w) => !w.sent);
-    if (!open.length) return;
+    if (sending) { sendAgain = true; return; }
+    const next = () => NAMES.find((n) => waiting(n).length);
+    if (!next()) return;
     sending = true;
-    if (view === 'add') renderMine();
+    clearTimeout(sendTimer);
+    let sent = 0;
+    let offline = false;
     try {
-      await api('POST', '?on_conflict=id',
-        open.map((w) => ({ id: w.id, begriff: w.text, von: name })),
-        'resolution=ignore-duplicates,return=minimal');
-      open.forEach((w) => { w.sent = true; });
-      saveMe();
-      toast(open.length === 1 ? 'Im Topf!' : open.length + ' Begriffe im Topf!');
-      syncPot(true);
-    } catch (e) {
-      if (!quiet) toast('Nicht gesendet. Prüf dein Internet.');
+      for (let name = next(); name && !offline; name = next()) {
+        const open = waiting(name);
+        if (view === 'add') renderMine();
+        try {
+          await post(name, open);
+          open.forEach((w) => { w.sent = true; });
+          sent += open.length;
+        } catch (e) {
+          if (!refused(e)) {
+            offline = true;
+          } else if (open.length === 1) {
+            open[0].bad = true;
+          } else {
+            // Ein Begriff im Stapel wurde abgelehnt: einzeln schicken, damit er die anderen nicht aufhält
+            for (const w of open) {
+              try {
+                await post(name, [w]);
+                w.sent = true;
+                sent++;
+              } catch (e2) {
+                if (refused(e2)) w.bad = true; else { offline = true; break; }
+              }
+            }
+          }
+        }
+        saveMe();
+      }
     } finally {
       sending = false;
+      saveMe();
       if (view === 'add') renderMine();
     }
+    if (sent) {
+      toast(sent === 1 ? 'Im Topf!' : sent + ' Begriffe im Topf!');
+      syncPot(true);
+    }
+    if (offline) {
+      sendFails++;
+      if (!quiet) toast('Noch nicht gesendet. Ich versuche es gleich wieder.');
+      if (sendFails < 80) sendTimer = setTimeout(() => sendMine(true), 4000);
+    } else {
+      sendFails = 0;
+    }
+    if (sendAgain) { sendAgain = false; sendMine(true); }
   }
 
   $('add-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const input = $('add-input');
-    const text = clean(input.value).slice(0, MAX_LEN);
+    const text = cut(clean(input.value));
     const err = $('add-error');
     err.hidden = true;
     if (!me.name || !text) return;
-    if (mine().some((w) => w.text.toLowerCase() === text.toLowerCase())) {
+    if (mine().some((w) => !w.bad && key(w.text) === key(text))) {
       err.textContent = 'Den Begriff hast du schon eingeworfen.';
       err.hidden = false;
       return;
@@ -1014,8 +1089,10 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     if (!free()) return;
     const w = currentWord();
     if (w && !w.used) {
-      w.used = true;
-      w.d = 1;
+      const k = key(w.text);
+      const t = Date.now();
+      // auch die Dubletten desselben Begriffs von anderen Leuten als gespielt markieren
+      pot.forEach((x) => { if (!x.used && key(x.text) === k) { x.used = true; x.d = 1; x.t = t; } });
       game.scores[game.team]++;
       turnHits.push(w.text);
       savePot();
@@ -1115,11 +1192,16 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     if (e.key === 'ArrowRight') { e.preventDefault(); hit(); }
     if (e.key === 'ArrowLeft') { e.preventDefault(); skip(); }
   });
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { pause(); return; }
-    if (view === 'home' || view === 'teams' || view === 'ready' || view === 'end') syncPot(false);
+  // Zurück auf der Seite oder wieder online: Ausstehendes nachreichen und den Topf auffrischen
+  function catchUp() {
+    sendMine(true);
     flush();
+    if (view === 'home' || view === 'teams' || view === 'ready' || view === 'end') syncPot(false);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pause(); else catchUp();
   });
+  window.addEventListener('online', catchUp);
 
   /* ── Zugende ── */
   function renderTurnEnd() {
@@ -1158,6 +1240,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   loadState();
   show('home');
   syncPot(true);
+  sendMine(true);   // was beim letzten Besuch nicht mehr rausging
 })();
 </script>
 </body>
