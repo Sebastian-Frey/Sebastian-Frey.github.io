@@ -324,7 +324,6 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
       <button id="go-game" class="btn btn-go btn-big" type="button">Spiel starten</button>
       <div class="hub-foot">
         <button id="go-new" class="btn btn-text" type="button">Neues Spiel mit neuen Teams</button>
-        <button id="b-recycle" class="btn btn-text" type="button">Gespielte Begriffe zurück in den Topf</button>
       </div>
     </div>
   </section>
@@ -429,7 +428,6 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     </div>
     <div class="stack end-actions">
       <button id="b-continue" class="btn btn-go btn-big" type="button">Weiterspielen</button>
-      <button id="b-refill" class="btn btn-go" type="button">Gespielte Begriffe zurück in den Topf</button>
       <button id="b-newteams" class="btn btn-line" type="button">Neues Spiel mit neuen Teams</button>
       <button id="b-home" class="btn btn-text" type="button">Zur Startseite</button>
     </div>
@@ -455,6 +453,8 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   /* ── Einstellungen ── */
   const NAMES = ['Sebi', 'Emilia', 'Kili', 'Luki', 'Louz', 'Flo', 'Dani', 'David', 'Chrisi', 'Laila', 'Toni', 'Fiffi'];
   const TURN_SECONDS = 90;
+  const SKIPS_PER_TURN = 1;   // Skips pro Zug
+  const SKIP_LIMIT = 3;       // so oft geskippt, fliegt ein Begriff aus dem Topf
   const MAX_LEN = 40;
   // Supabase-Tabelle pantomime_begriffe. Der Schlüssel ist der öffentliche (publishable) Schlüssel,
   // die Tabelle erlaubt damit nur: lesen, einwerfen, als gespielt markieren.
@@ -504,7 +504,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   /* ── Zustand ── */
   let view = 'home';
   let me = { name: null, lists: {} };   // auf diesem Handy eingetippte Begriffe je Name: {id, text, sent, bad (abgelehnt)}
-  let pot = [];                         // Topf: {id, text, by, used, d (Änderung noch nicht gespeichert), t (Zeit der letzten Änderung hier)}
+  let pot = [];                         // Topf: {id, text, by, used, k (Skips), d (Änderung noch nicht gespeichert), t (Zeit der letzten Änderung hier)}
   let potState = 'loading';             // loading | ok | offline
   let game = null;                      // {teams: [[..],[..]], next: [0,0], team, scores: [0,0]}
   let pick = {};                        // Teamwahl: Name -> 0 | 1
@@ -524,7 +524,6 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
       return true;
     });
   }
-  const playedCount = () => new Set(pot.filter((w) => w.used).map((w) => key(w.text))).size;
   const mine = () => (me.name ? (me.lists[me.name] = me.lists[me.name] || []) : []);
 
   function validGame(g) {
@@ -547,7 +546,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     }
     const p = local.get(KEY.pot, []);
     pot = (Array.isArray(p) ? p : []).filter(okWord)
-      .map((w) => ({ id: w.id, text: w.text, by: NAMES.includes(w.by) ? w.by : null, used: !!w.used, d: w.d ? 1 : 0, t: 0 }));
+      .map((w) => ({ id: w.id, text: w.text, by: NAMES.includes(w.by) ? w.by : null, used: !!w.used, k: Math.min(SKIP_LIMIT, Number(w.k) || 0), d: w.d ? 1 : 0, t: 0 }));
     const g = local.get(KEY.game, null);
     game = validGame(g) ? { teams: g.teams, next: g.next, team: g.team, scores: g.scores } : null;
   }
@@ -592,7 +591,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     syncing = (async () => {
       const started = Date.now();
       try {
-        const rows = await api('GET', '?select=id,begriff,von,gespielt&order=erstellt_am.asc&limit=1000');
+        const rows = await api('GET', '?select=id,begriff,von,gespielt,skips&order=erstellt_am.asc&limit=1000');
         const keep = new Map(pot.filter((w) => w.d || (w.t && w.t >= started)).map((w) => [w.id, w]));
         pot = (Array.isArray(rows) ? rows : [])
           .map((r) => ({
@@ -600,13 +599,14 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
             text: cut(clean(r.begriff)),
             by: NAMES.includes(r.von) ? r.von : null,
             used: r.gespielt === true,
+            k: Math.max(0, Math.min(SKIP_LIMIT, Number(r.skips) || 0)),
             d: 0,
             t: 0,
           }))
           .filter(okWord);
         pot.forEach((w) => {
           const here = keep.get(w.id);
-          if (here) { w.used = here.used; w.d = here.d; w.t = here.t; }
+          if (here) { w.used = here.used; w.k = Math.max(w.k, here.k || 0); w.d = here.d; w.t = here.t; }
         });
         // Wurde ein Begriff schon gespielt und jemand wirft ihn später noch einmal ein, gilt auch der neue als gespielt
         const gone = new Set(pot.filter((w) => w.used).map((w) => key(w.text)));
@@ -634,7 +634,8 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   let flushAgain = false;
   let flushTimer = null;
   let flushFails = 0;
-  // Speichert „gespielt“-Änderungen. Klappt es nicht, bleibt der Stand auf dem Handy und wird später nachgereicht.
+  // Speichert „gespielt“ und die Skip-Zahl. Die Datenbank löscht den Begriff dann selbst, wenn er gespielt
+  // oder zum dritten Mal geskippt ist. Klappt es nicht, bleibt der Stand auf dem Handy und wird nachgereicht.
   async function flush() {
     if (flushing) { flushAgain = true; return; }
     if (!pot.some((w) => w.d)) return;
@@ -647,10 +648,11 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
           const before = pot.find((w) => w.id === id);
           if (!before || !before.d) continue;
           const used = before.used;
-          await api('PATCH', '?id=eq.' + encodeURIComponent(id), { gespielt: used }, 'return=minimal');
+          const k = Math.min(SKIP_LIMIT, before.k || 0);
+          await api('PATCH', '?id=eq.' + encodeURIComponent(id), { gespielt: used, skips: k }, 'return=minimal');
           const after = pot.find((w) => w.id === id);
           if (after) {
-            if (after.used === used) after.d = 0; else flushAgain = true;
+            if (after.used === used && Math.min(SKIP_LIMIT, after.k || 0) === k) after.d = 0; else flushAgain = true;
           }
         }
         savePot();
@@ -722,21 +724,19 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   /* ── Start ── */
   function renderHome() {
     const left = unused().length;
-    const played = playedCount();
     let line;
-    if (!pot.length) {
-      line = potState === 'loading' ? 'Der Topf wird geladen …'
+    if (!left) {
+      line = potState === 'loading' && !pot.length ? 'Der Topf wird geladen …'
         : potState === 'offline' ? 'Keine Verbindung zum Topf. Prüf dein Internet.'
-        : 'Der Topf ist noch leer.';
+        : 'Der Topf ist leer.';
     } else {
-      line = 'Im Topf: ' + plural(left, 'Begriff', 'Begriffe') + '.' + (played ? ' Schon gespielt: ' + played + '.' : '');
+      line = 'Im Topf: ' + plural(left, 'Begriff', 'Begriffe') + '.';
       if (potState === 'offline') line += ' Keine Verbindung, das ist der Stand von vorhin.';
     }
     $('pot-line').textContent = line;
     $('go-game').textContent = game ? 'Weiterspielen' : 'Spiel starten';
     $('go-game').disabled = !game && left === 0;
     $('go-new').hidden = !game;
-    $('b-recycle').hidden = played === 0;
   }
 
   $('go-add').addEventListener('click', () => show('add'));
@@ -753,22 +753,6 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     show('teams');
   }
 
-  async function recycle() {
-    if (!(await ask('Alle gespielten Begriffe zurück in den Topf legen?', 'Zurücklegen'))) return;
-    try {
-      await api('PATCH', '?gespielt=is.true', { gespielt: false }, 'return=minimal');
-      const t = Date.now();
-      pot.forEach((w) => { w.used = false; w.d = 0; w.t = t; });
-      savePot();
-      toast('Alle Begriffe sind wieder im Topf.');
-      show(view === 'end' ? 'ready' : view);
-      syncPot(true);
-    } catch (e) {
-      toast('Das hat nicht geklappt. Prüf dein Internet.');
-    }
-  }
-  $('b-recycle').addEventListener('click', recycle);
-  $('b-refill').addEventListener('click', recycle);
 
   document.querySelectorAll('[data-back]').forEach((b) => b.addEventListener('click', () => show('home')));
 
@@ -1032,6 +1016,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
   let turnSeen = new Set();
   let turnHits = [];
   let turnSkips = 0;
+  let turnOut = [];   // in diesem Zug zum dritten Mal geskippt und rausgeflogen
   let deadline = 0;
   let remainingMs = TURN_SECONDS * 1000;
   let timerId = null;
@@ -1059,6 +1044,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     keepAwake();
     turnHits = [];
     turnSkips = 0;
+    turnOut = [];
     turnSeen = new Set();
     currentId = null;
     paused = false;
@@ -1106,13 +1092,34 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     flash('is-hit');
   }
 
+  // Ein Skip pro Zug. Jeder Skip wird am Begriff gezählt; beim dritten fliegt der Begriff aus dem Topf.
   function skip() {
-    if (!free()) return;
+    if (turnSkips >= SKIPS_PER_TURN || !free()) return;
     if (unused().length <= 1) { toast('Das ist der letzte Begriff im Topf.'); return; }
-    draw();
+    const w = currentWord();
+    let out = false;
+    if (w) {
+      const k = key(w.text);
+      const t = Date.now();
+      const same = pot.filter((x) => key(x.text) === k);
+      const count = Math.min(SKIP_LIMIT, Math.max(0, ...same.map((x) => x.k || 0)) + 1);
+      out = count >= SKIP_LIMIT;
+      same.forEach((x) => { x.k = count; x.d = 1; x.t = t; if (out) x.used = true; });
+      if (out) turnOut.push(w.text);
+      savePot();
+      flush();
+    }
     turnSkips++;
+    renderSkip();
+    if (out) toast('Dreimal geskippt, der Begriff fliegt raus.');
+    if (!draw()) { endTurn('empty'); return; }
     renderTerm();
     flash('is-skip');
+  }
+  function renderSkip() {
+    const none = turnSkips >= SKIPS_PER_TURN;
+    $('b-skip').disabled = none;
+    $('b-skip').textContent = none ? 'Kein Skip' : 'Skip';
   }
 
   function endTurn(reason) {
@@ -1121,7 +1128,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     letSleep();
     const who = now();
     currentId = null;
-    lastTurn = { name: who.name, team: who.team, hits: turnHits.slice(), skips: turnSkips };
+    lastTurn = { name: who.name, team: who.team, hits: turnHits.slice(), skips: turnSkips, out: turnOut.slice() };
     if (reason === 'time') buzz();
     game.next[who.team]++;
     game.team = 1 - who.team;
@@ -1151,6 +1158,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     head.append(document.createTextNode(who.name + ', '), el('span', 't' + (who.team + 1), 'Team ' + (who.team + 1)));
     $('pause').hidden = true;
     renderTurnScore();
+    renderSkip();
     renderTerm();
     renderClock();
   }
@@ -1209,6 +1217,7 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
     $('te-line').textContent = lastTurn.name + ' holt ' + plural(n, 'Punkt', 'Punkte') + ' für Team ' + (lastTurn.team + 1) + '.';
     let text = n ? 'Erraten: ' + lastTurn.hits.join(', ') + '.' : 'Diesmal nichts erraten.';
     if (lastTurn.skips) text += ' ' + lastTurn.skips + '-mal geskippt.';
+    if (lastTurn.out && lastTurn.out.length) text += ' Rausgeflogen: ' + lastTurn.out.join(', ') + '.';
     $('te-terms').textContent = text;
     $('b-next').textContent = 'Weiter zu ' + now().name;
   }
@@ -1231,7 +1240,6 @@ input[type=text]:focus { outline: none; border-color: var(--gelb); }
       p.append(el('span', 't' + (t + 1), 'Team ' + (t + 1) + ': '), document.createTextNode(game.teams[t].join(', ')));
     });
     $('b-continue').hidden = left === 0;
-    $('b-refill').hidden = left > 0 || pot.length === 0;
   }
   $('b-continue').addEventListener('click', () => show('ready'));
   $('b-newteams').addEventListener('click', newTeams);

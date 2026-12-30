@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
   - Data lives in the Supabase table `public.pantomime_begriffe`, called over the REST API with the project's publishable key. Without sign-in the table allows reading, inserting (`id`, `begriff`, `von`) and flipping `gespielt`; no delete, text max 40 characters, names limited to the list, 1000-row cap.
   - If the connection drops, unsent words and "played" marks stay on the phone and are delivered later; sending twice creates no duplicates.
   - Bundles the Abril Fatface font (SIL OFL, license file alongside).
+  - Rule changes during the first game night: a guessed word is deleted from the table right away (database trigger, the page still only flags it), each turn has one skip, and a word skipped for the third time is removed as well (`skips` column). The "put played words back" buttons are gone, since played words no longer exist.
   - Hardened after a load test (12 phones typing at once on a flaky connection while a game runs): words typed while a send is still in flight are no longer left behind, failed sends retry on their own, one rejected word no longer blocks the rest of a batch, the same word thrown in by several people is played only once, and a late pot response can no longer undo a fresh hit.
 
 ### Changed
